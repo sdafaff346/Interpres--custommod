@@ -96,6 +96,7 @@ const DEFAULT_SETTINGS = {
     sealMacros: true,        // {{매크로}} 봉인
     sealTags: '',            // 번역에서 통째로 제외할 HTML 태그명 (쉼표 구분)
     readerNote: '',          // 독자 지시문
+    characterNotes: {},      // (개조) 캐릭터별 지시문 { 캐릭터 카드 파일 이름(avatar): 글 }
     autoGlossary: false,     // 답변이 쌓이면 새 고유명사를 용어집에 덧붙인다
     autoGlossaryEvery: 10,   // 답변 몇 개마다
     compareEnabled: false,   // 대조 창에서 다른 모델의 번역과 견줘 보기
@@ -251,6 +252,7 @@ function isolateBook(store) {
     const carriedV = store.voiceCards;
     store.glossary = [];
     store.voiceCards = [];
+    delete store.chatNote;               // (개조) 챗 지시문은 그 챗방 것이라 딸려온 것은 버린다
     stashCarry(store, carriedG, carriedV, 'chat');
     store.chatId = id;
     delete store.bookSeeded;
@@ -352,13 +354,41 @@ async function importBookFile(file, owner, scope, policy) {
  * 어떤 경로로 저장소가 오염됐든 남의 방 목록이 프롬프트에 실리지는 않는다.
  */
 function bookForChat(ownerChatId) {
-    const empty = { glossary: [], voiceCards: [] };
+    const empty = { glossary: [], voiceCards: [], chatNote: '', characterNotes: [] };
     const now = currentChatId();
     if (!now) return empty;                            // 챗이 안 열린 상태 — 실을 근거가 없다
     if (ownerChatId && ownerChatId !== now) return empty;   // 번역 도중 챗방이 바뀌었다
     const store = getStore();
     if (store.chatId !== now) return empty;            // 격리 도장이 이 챗방 것이 아니다
-    return { glossary: store.glossary || [], voiceCards: store.voiceCards || [] };
+    return {
+        glossary: store.glossary || [], voiceCards: store.voiceCards || [],
+        chatNote: String(store.chatNote || '').trim(),         // (개조) 챗 지시문
+        characterNotes: characterNotesForChat(),               // (개조) 캐릭터 지시문
+    };
+}
+
+/** (개조) 지금 챗의 캐릭터들. 그룹 챗이면 멤버 전부 */
+function chatCharacters() {
+    try {
+        const ctx = getContext();
+        const all = ctx.characters || [];
+        if (ctx.groupId) {
+            const group = (ctx.groups || []).find(g => String(g.id) === String(ctx.groupId));
+            return (group?.members || []).map(avatar => all.find(c => c?.avatar === avatar)).filter(Boolean);
+        }
+        const char = all[ctx.characterId];
+        return char?.avatar ? [char] : [];
+    } catch {
+        return [];
+    }
+}
+
+/** (개조) 지금 챗 캐릭터들의 지시문 — 비어 있는 것은 뺀다 */
+function characterNotesForChat() {
+    const notes = getSettings().characterNotes || {};
+    return chatCharacters()
+        .map(c => ({ name: c.name || c.avatar, note: String(notes[c.avatar] || '').trim() }))
+        .filter(c => c.note);
 }
 
 /** 이 챗방으로 가져올 수 있는 격리된 목록 (다른 챗방에서 딸려왔거나 구버전 전역에 남은 것) */
@@ -616,6 +646,18 @@ function buildUserPrompt(sealed, srcCode, dstCode, { contextLines = [], extraNot
         parts.push(`[READER'S DIRECTIVE — follow unless it breaks the core rules]\n${note}`);
     }
 
+    // (개조) 캐릭터·챗 지시문. 서로 부딪히면 챗 > 캐릭터 > 공통 순으로 따른다
+    const charNotes = book.characterNotes || [];
+    if (charNotes.length) {
+        parts.push(`[CHARACTER DIRECTIVE — follow unless it breaks the core rules]\n${charNotes.map(c => `${c.name}: ${c.note}`).join('\n')}`);
+    }
+    if (book.chatNote) {
+        parts.push(`[CHAT DIRECTIVE — for this chat only; follow unless it breaks the core rules]\n${book.chatNote}`);
+    }
+    if ([note, charNotes.length, book.chatNote].filter(Boolean).length > 1) {
+        parts.push('[DIRECTIVE PRIORITY]\nWhere these directives disagree, the chat directive wins over the character directive, and the character directive wins over the reader\'s directive.');
+    }
+
     parts.push(`[RENDERING DIAL]\n${TONE_DIAL_LINES[tone] || TONE_DIAL_LINES[s.toneDial] || TONE_DIAL_LINES[3]}`);
 
     if (extraNote) parts.push(extraNote);
@@ -774,7 +816,7 @@ async function callTranslator(systemPrompt, userPrompt, { maxTokens, usePrefill 
     // 견줄 모델: 번역 모델 설정과 상관없이 지정한 프로필(없으면 지금 연결된 API)로 보낸다
     if (route !== undefined) {
         const via = { apiMode: route ? 'profile' : 'current', profileId: route };
-        return await raceAbort(callTranslatorST(via, systemPrompt, userPrompt, tokens, usePrefill), signal);
+        return await raceTimeout(callTranslatorST(via, systemPrompt, userPrompt, tokens, usePrefill), signal);
     }
 
     if (settings.apiMode === 'proxy') {
@@ -788,7 +830,25 @@ async function callTranslator(systemPrompt, userPrompt, { maxTokens, usePrefill 
         return await callDirectApi(systemPrompt, userPrompt, tokens, usePrefill, signal);
     }
     // 아래 두 길은 요청을 끊을 수 없다 — 취소하면 기다리기만 멈추고 늦게 온 결과는 버린다
-    return await raceAbort(callTranslatorST(settings, systemPrompt, userPrompt, tokens, usePrefill), signal);
+    return await raceTimeout(callTranslatorST(settings, systemPrompt, userPrompt, tokens, usePrefill), signal);
+}
+
+/**
+ * (개조) 현재 연결·커넥션 프로필 방식에도 대기 시간 제한을 둔다.
+ * 커스텀 API·리버스 프록시처럼 120초 안에 응답이 없으면 실패로 처리해 다음 메시지로 넘어간다.
+ * 요청 자체는 끊을 수 없으므로 기다리기만 멈추고 늦게 온 결과는 버린다.
+ */
+const ST_TIMEOUT_MS = 120 * 1000;
+async function raceTimeout(promise, signal) {
+    const limit = withTimeout(signal, ST_TIMEOUT_MS);
+    try {
+        return await raceAbort(promise, limit.signal);
+    } catch (e) {
+        if (limit.timedOut()) throw new Error('번역 모델의 응답 대기 시간(120초)이 초과되었습니다. 잠시 후 다시 시도해 보세요.');
+        throw e;
+    } finally {
+        limit.done();
+    }
 }
 
 async function callTranslatorST(settings, systemPrompt, userPrompt, tokens, usePrefill) {
@@ -2135,6 +2195,18 @@ function updateStatsUI() {
     }
 }
 
+/** (개조) 캐릭터·챗 지시문 칸을 지금 챗에 맞춘다 */
+function renderDirectives() {
+    const chars = chatCharacters();
+    const $pick = $('#icb_char_note_pick').empty();
+    for (const c of chars) $pick.append($('<option>').val(c.avatar).text(c.name || c.avatar));
+    $pick.toggle(chars.length > 1);
+    $('#icb_char_note_who').text(!chars.length ? '챗을 열면 쓸 수 있습니다' : chars.length > 1 ? '그룹 멤버를 골라 쓰세요' : chars[0].name || chars[0].avatar);
+    $('#icb_char_note').prop('disabled', !chars.length).val(chars.length ? (getSettings().characterNotes[$pick.val()] || '') : '');
+    const open = Boolean(currentChatId());
+    $('#icb_chat_note').prop('disabled', !open).val(open ? (getBook().chatNote || '') : '');
+}
+
 /** 다른 챗방/구버전 전역에서 딸려온 목록 안내 — 사용자가 누르기 전엔 번역에 쓰이지 않는다 */
 function renderCarryNotice() {
     const $box = $('#icb_carry_notice').empty();
@@ -2239,6 +2311,7 @@ function syncUIFromSettings() {
     $('#icb_context_pairs').val(s.contextPairs);
     $('#icb_seal_tags').val(s.sealTags);
     $('#icb_reader_note').val(s.readerNote);
+    renderDirectives();
     $('#icb_auto_glossary').prop('checked', Boolean(s.autoGlossary));
     $('#icb_auto_glossary_every').val(s.autoGlossaryEvery ?? 10);
     $('#icb_compare_on').prop('checked', Boolean(s.compareEnabled));
@@ -2301,6 +2374,22 @@ function bindUI() {
     $('#icb_context_pairs').on('change', function () { s().contextPairs = Math.max(0, Math.min(6, Number(this.value) || 0)); save(); });
     $('#icb_seal_tags').on('change', function () { s().sealTags = this.value; save(); });
     $('#icb_reader_note').on('change', function () { s().readerNote = this.value; save(); });
+    // (개조) 캐릭터 지시문은 확장 설정에 캐릭터 카드 파일 이름 기준으로, 챗 지시문은 이 챗방 저장소에 둔다
+    $('#icb_char_note_pick').on('change', function () { $('#icb_char_note').val(s().characterNotes[this.value] || ''); });
+    $('#icb_char_note').on('change', function () {
+        const avatar = $('#icb_char_note_pick').val();
+        if (!avatar) return;
+        if (this.value.trim()) s().characterNotes[avatar] = this.value;
+        else delete s().characterNotes[avatar];
+        save();
+    });
+    $('#icb_chat_note').on('change', async function () {
+        if (!currentChatId()) return;
+        const book = getBook();
+        if (this.value.trim()) book.chatNote = this.value;
+        else delete book.chatNote;
+        await persistBook();
+    });
     $('#icb_auto_glossary').on('change', function () { s().autoGlossary = this.checked; save(); });
     $('#icb_auto_glossary_every').on('change', function () { s().autoGlossaryEvery = Math.max(3, Math.min(50, Math.round(Number(this.value) || 10))); this.value = s().autoGlossaryEvery; save(); });
     $('#icb_compare_on').on('change', function () {
@@ -2734,6 +2823,7 @@ function bindEvents() {
         // 용어집·말투 카드는 챗방별 — 화면 목록을 이 챗의 것으로 갱신
         renderGlossary();
         renderVoiceCards();
+        renderDirectives();     // (개조)
     });
 }
 
