@@ -208,3 +208,104 @@ test('settings panel has the Custom controls and the Graphite input icon', () =>
     for (const id of ['icb_chunk_paragraphs', 'icb_auto_render_recovery']) assert.ok(html.includes(`id="${id}"`), id);
     assert.match(source, /const COMPOSER_ICON = 'fa-graphite fa-thin fa-language';/);
 });
+
+/* ---------- (1.2.1) 캐릭터·챗 지시문 ---------- */
+
+const seraphina = { avatar: 'Seraphina.png', name: 'Seraphina' };
+const lucien = { avatar: 'Lucien.png', name: 'Lucien' };
+const promptOf = (app) => app.calls.at(-1);
+
+test('only the shared directive set: the prompt is the same as before (no new blocks)', async () => {
+    const app = await runtime({ translate: fakeTranslator });
+    app.context.getContext = () => ({ chatId: 'chat-1', saveChat: async () => {}, characters: [seraphina], characterId: 0 });
+    app.getSettings().readerNote = 'Dialogue in banmal.';
+    await app.translateText('Hello there.', 'en', 'ko');
+    assert.match(promptOf(app), /\[READER'S DIRECTIVE[^\]]*\]\nDialogue in banmal\./);
+    assert.doesNotMatch(promptOf(app), /CHARACTER DIRECTIVE|CHAT DIRECTIVE|DIRECTIVE PRIORITY/);
+});
+
+test('character and chat directives reach the prompt, with chat > character > shared priority', async () => {
+    const app = await runtime({ translate: fakeTranslator });
+    app.context.getContext = () => ({ chatId: 'chat-1', saveChat: async () => {}, characters: [lucien, seraphina], characterId: 1 });
+    const s = app.getSettings();
+    s.readerNote = 'Shared rule.';
+    s.characterNotes = { 'Seraphina.png': 'She speaks politely.', 'Lucien.png': 'Not in this chat.' };
+    app.getStore().chatNote = 'Narration in past tense.';
+    await app.translateText('Hello there.', 'en', 'ko');
+    const p = promptOf(app);
+    assert.match(p, /\[CHARACTER DIRECTIVE[^\]]*\]\nSeraphina: She speaks politely\./);
+    assert.doesNotMatch(p, /Not in this chat/, 'a character outside this chat is not used');
+    assert.match(p, /\[CHAT DIRECTIVE[^\]]*\]\nNarration in past tense\./);
+    assert.match(p, /\[DIRECTIVE PRIORITY\]\n.*chat directive wins over the character directive.*character directive wins over the reader's directive/);
+    assert.ok(p.indexOf('CHAT DIRECTIVE') < p.indexOf('=== PASSAGE START ==='));
+});
+
+test('a group chat includes every member character directive', async () => {
+    const app = await runtime({ translate: fakeTranslator });
+    app.context.getContext = () => ({
+        chatId: 'group-chat', saveChat: async () => {}, characters: [seraphina, lucien], characterId: undefined,
+        groupId: 'g1', groups: [{ id: 'g1', members: ['Seraphina.png', 'Lucien.png'] }],
+    });
+    app.getSettings().characterNotes = { 'Seraphina.png': 'Polite.', 'Lucien.png': 'Blunt.' };
+    await app.translateText('Hello there.', 'en', 'ko');
+    assert.match(promptOf(app), /\nSeraphina: Polite\.\nLucien: Blunt\./);
+    assert.doesNotMatch(promptOf(app), /DIRECTIVE PRIORITY/, 'one kind of directive needs no priority line');
+});
+
+test('a chat directive carried into another chat (new chat or branch) is not used there', async () => {
+    const app = await runtime({ translate: fakeTranslator });
+    let chatId = 'chat-A';
+    app.context.getContext = () => ({ chatId, saveChat: async () => {}, characters: [seraphina], characterId: 0 });
+    app.getStore().chatNote = 'Only for chat A.';
+    chatId = 'chat-B';                                   // 같은 chat_metadata가 딸려온 다른 챗
+    await app.translateText('Hello there.', 'en', 'ko');
+    assert.doesNotMatch(promptOf(app), /Only for chat A/);
+    assert.equal(app.getStore().chatNote, undefined, 'the carried chat directive is dropped');
+});
+
+test('changing a directive does not change the translation memory key (old translations stay)', () => {
+    const src = source.match(/function settingsFingerprint\(\) \{[\s\S]*?\n\}/)[0];
+    assert.doesNotMatch(src, /readerNote|characterNotes|chatNote/);
+});
+
+test('settings panel has the character and chat directive fields under the shared directive', () => {
+    const at = (id) => html.indexOf(`id="${id}"`);
+    for (const id of ['icb_char_note', 'icb_char_note_pick', 'icb_chat_note']) assert.ok(at(id) > at('icb_reader_note'), id);
+    assert.ok(at('icb_chat_note') < html.indexOf('data-panel="style"'), 'still on the basic tab');
+});
+
+/* ---------- (1.2.1) 현재 연결·커넥션 프로필 대기 시간 제한 ---------- */
+
+test('"current connection" mode gives up after 120 seconds and reports a failure, not a cancel', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const app = await runtime();
+    app.context.generateRaw = () => new Promise(() => {});   // 응답이 오지 않는다
+    app.getSettings().apiMode = 'current';
+    const call = app.run('callTranslator("sys", "user", {})');
+    let settled = false;
+    call.catch(() => {}).finally(() => { settled = true; });
+    await new Promise(r => setImmediate(r));
+    t.mock.timers.tick(119 * 1000);
+    await new Promise(r => setImmediate(r));
+    assert.equal(settled, false, 'still waiting before 120 s');
+    t.mock.timers.tick(1000);
+    await assert.rejects(call, (e) => e.name !== 'AbortError' && /120초/.test(e.message));
+});
+
+test('cancelling a "current connection" request is still a cancel', async () => {
+    const app = await runtime();
+    app.context.generateRaw = () => new Promise(() => {});
+    const ctl = new AbortController();
+    app.context.ctl = ctl;
+    const call = app.run('callTranslator("sys", "user", { signal: ctl.signal })');
+    ctl.abort();
+    await assert.rejects(call, (e) => e.name === 'AbortError');
+});
+
+/* ---------- (1.2.1) 옛 v1.1.x 파일 정리 ---------- */
+
+test('no leftover v1.1.x files at the root', () => {
+    for (const old of ['settings.html', 'code-block-toggle.mjs', 'translation-job.mjs', 'batch-translation.test.mjs', 'standalone.test.mjs']) {
+        assert.throws(() => readFileSync(new URL(`../${old}`, import.meta.url)), old);
+    }
+});

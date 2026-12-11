@@ -1,7 +1,7 @@
 <div id="icb_settings" class="icb">
     <div class="inline-drawer">
         <div class="inline-drawer-toggle inline-drawer-header">
-            <b><i class="fa-solid fa-earth-asia"></i> Interpres Custom <span class="icb__version">v 1.2.0</span></b>
+            <b><i class="fa-solid fa-earth-asia"></i> Interpres Custom <span class="icb__version">v 1.2.1</span></b>
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content">
@@ -89,6 +89,17 @@
                     <label for="icb_reader_note">지시문 <small>번역할 때마다 함께 전달됩니다</small></label>
                     <textarea id="icb_reader_note" class="text_pole" rows="3" placeholder="예: 대사는 반말, 나레이션은 문어체."></textarea>
                 </div>
+                <!-- (개조) 캐릭터·챗 지시문 -->
+                <div class="icb__field">
+                    <label for="icb_char_note">캐릭터 지시문 <small id="icb_char_note_who">챗을 열면 쓸 수 있습니다</small></label>
+                    <select id="icb_char_note_pick" class="text_pole" style="display:none;"></select>
+                    <textarea id="icb_char_note" class="text_pole" rows="3" placeholder="예: 이 캐릭터의 대사는 존댓말로."></textarea>
+                </div>
+                <div class="icb__field">
+                    <label for="icb_chat_note">챗 지시문 <small>이 챗에서만 쓰입니다</small></label>
+                    <textarea id="icb_chat_note" class="text_pole" rows="3" placeholder="예: 이 챗에서는 나레이션을 과거형으로."></textarea>
+                </div>
+                <p class="icb__note">지시문끼리 부딪히면 챗 → 캐릭터 → 공통 순으로 따릅니다. 바꾼 지시문은 새로 번역하는 메시지부터 쓰이고, 이미 번역된 메시지는 <i class="fa-solid fa-arrows-rotate"></i> 다시 번역으로 고칠 수 있습니다.</p>
                 <p class="icb__note">
                     메시지 메뉴의 <i class="fa-solid fa-earth-asia"></i> 번역/원문,
                     <i class="fa-solid fa-arrows-rotate"></i> 다시 번역,
