@@ -1,13 +1,13 @@
 {
-    "display_name": "Interpres Custom v 1.2.1",
+    "display_name": "Interpres Custom v 1.2.2",
     "loading_order": 25,
     "requires": [],
     "optional": [],
     "js": "index.js",
     "css": "style.css",
     "author": "tincansimagine (original); GGANG197E82 (Codeblocks modification)",
-    "version": "1.2.1",
+    "version": "1.2.2",
     "homePage": "https://github.com/GGANG197E82/ST-Interpres-Codeblocks",
-    "description": "Interpres v1.7.0 기반 비공식 개조판. 원본과 함께 설치해도 충돌하지 않는 독립 설정·저장소, HTML 화면 자동 복구, 원문 보기 즉시 전환, 영국식 영어, 내 메시지 포함 전체 번역, 캐릭터·챗 지시문.",
+    "description": "Interpres v1.7.0 기반 비공식 개조판. 원본과 함께 설치해도 충돌하지 않는 독립 설정·저장소, HTML 화면 자동 복구, 원문 보기 즉시 전환, 영국식 영어, 내 메시지 포함 전체 번역, 캐릭터·챗 지시문, 공통·캐릭터·챗 금지어.",
     "dependencies": []
 }

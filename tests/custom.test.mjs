@@ -309,3 +309,104 @@ test('no leftover v1.1.x files at the root', () => {
         assert.throws(() => readFileSync(new URL(`../${old}`, import.meta.url)), old);
     }
 });
+
+/* ---------- (1.2.2) 공통·캐릭터·챗 금지어 ---------- */
+
+const bannedBlock = (p) => (p.match(/\[BANNED WORDS[^\]]*\]\n([\s\S]*?)(?:\n\n|$)/) || [])[1];
+
+test('no banned words set: no banned block and a single call', async () => {
+    const app = await runtime({ translate: fakeTranslator });
+    await app.translateText('Hello there.', 'en', 'ko');
+    assert.equal(app.calls.length, 1);
+    assert.doesNotMatch(promptOf(app), /BANNED WORDS/);
+});
+
+test('common, character (this chat only) and chat banned words are merged, trimmed and de-duplicated', async () => {
+    const app = await runtime({ translate: fakeTranslator });
+    app.context.getContext = () => ({ chatId: 'chat-1', saveChat: async () => {}, characters: [lucien, seraphina], characterId: 1 });
+    const s = app.getSettings();
+    s.bannedWords = '  갑자기 \n\n그녀\n';
+    s.characterBannedWords = { 'Seraphina.png': '살짝\n갑자기', 'Lucien.png': '남의것' };
+    app.getStore().chatBannedWords = '\n문득\n';
+    await app.translateText('Hello there.', 'en', 'ko');
+    const p = promptOf(app);
+    assert.equal(bannedBlock(p), '갑자기\n그녀\n살짝\n문득');
+    assert.ok(p.indexOf('BANNED WORDS') < p.indexOf('=== PASSAGE START ==='));
+});
+
+test('a group chat uses every member character banned words', async () => {
+    const app = await runtime({ translate: fakeTranslator });
+    app.context.getContext = () => ({
+        chatId: 'group-chat', saveChat: async () => {}, characters: [seraphina, lucien], characterId: undefined,
+        groupId: 'g1', groups: [{ id: 'g1', members: ['Seraphina.png', 'Lucien.png'] }],
+    });
+    app.getSettings().characterBannedWords = { 'Seraphina.png': '살짝', 'Lucien.png': '젠장' };
+    await app.translateText('Hello there.', 'en', 'ko');
+    assert.equal(bannedBlock(promptOf(app)), '살짝\n젠장');
+});
+
+test('a banned word left in the rendering triggers exactly one retranslation, and its result is used', async () => {
+    const app = await runtime({ translate: (user) => (user.includes('[WORD CHECK]') ? '안녕, 거기.' : '갑자기 안녕, 거기.') });
+    app.getSettings().bannedWords = '갑자기';
+    const out = await app.translateText('Hello there.', 'en', 'ko');
+    assert.equal(app.calls.length, 2);
+    assert.match(app.calls[1], /\[WORD CHECK\][^\n]*갑자기/);
+    assert.equal(out, '안녕, 거기.');
+});
+
+test('a banned word still left after the retry is kept as is (no loop)', async () => {
+    const app = await runtime({ translate: (user) => (user.includes('[WORD CHECK]') ? '그래도 갑자기 안녕.' : '갑자기 안녕.') });
+    app.getSettings().bannedWords = '갑자기';
+    const out = await app.translateText('Hello there.', 'en', 'ko');
+    assert.equal(app.calls.length, 2);
+    assert.equal(out, '그래도 갑자기 안녕.');
+});
+
+test('banned word matching ignores case, finds the word inside a longer word, and ignores seal tags', async () => {
+    const app = await runtime();
+    app.getSettings().bannedWords = 'Seal\n사랑\nSUDDENLY';
+    assert.deepEqual([...app.run('bannedWordsIn("He suddenly smiled <seal-0/> 사랑스러운", bannedWordsFor(null))')], ['사랑', 'SUDDENLY']);
+});
+
+test('if the retry breaks the output or fails, the first rendering is kept', async () => {
+    const empty = await runtime({ translate: (user) => (user.includes('[WORD CHECK]') ? '' : '갑자기 안녕.') });
+    empty.getSettings().bannedWords = '갑자기';
+    assert.equal(await empty.translateText('Hello there.', 'en', 'ko'), '갑자기 안녕.');
+
+    const failing = await runtime({ translate: (user) => { if (user.includes('[WORD CHECK]')) throw new Error('network'); return '갑자기 안녕.'; } });
+    failing.getSettings().bannedWords = '갑자기';
+    assert.equal(await failing.translateText('Hello there.', 'en', 'ko'), '갑자기 안녕.');
+});
+
+test('already translated text is not retranslated when a banned word is added later', async () => {
+    const app = await runtime({ translate: () => '갑자기 안녕.' });
+    await app.translateText('Hello there.', 'en', 'ko');
+    app.getSettings().bannedWords = '갑자기';
+    assert.equal(await app.translateText('Hello there.', 'en', 'ko'), '갑자기 안녕.');
+    assert.equal(app.calls.length, 1, 'the translation memory is used, no new call');
+});
+
+test('chat banned words carried into another chat (new chat or branch) are dropped', async () => {
+    const app = await runtime({ translate: fakeTranslator });
+    let chatId = 'chat-A';
+    app.context.getContext = () => ({ chatId, saveChat: async () => {}, characters: [seraphina], characterId: 0 });
+    app.getStore().chatBannedWords = '문득';
+    chatId = 'chat-B';
+    await app.translateText('Hello there.', 'en', 'ko');
+    assert.doesNotMatch(promptOf(app), /BANNED WORDS/);
+    assert.equal(app.getStore().chatBannedWords, undefined);
+});
+
+test('banned words do not change the translation memory key', () => {
+    const src = source.match(/function settingsFingerprint\(\) \{[\s\S]*?\n\}/)[0];
+    assert.doesNotMatch(src, /banned/i);
+});
+
+test('settings panel has the three banned word fields on the basic tab, after the directives', () => {
+    const at = (id) => html.indexOf(`id="${id}"`);
+    for (const id of ['icb_banned_words', 'icb_char_banned', 'icb_chat_banned']) {
+        assert.ok(at(id) > at('icb_chat_note'), id);
+        assert.ok(at(id) < html.indexOf('data-panel="style"'), id);
+    }
+    assert.equal(manifest.version, '1.2.2');
+});
