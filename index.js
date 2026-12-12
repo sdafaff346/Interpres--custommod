@@ -97,6 +97,8 @@ const DEFAULT_SETTINGS = {
     sealTags: '',            // 번역에서 통째로 제외할 HTML 태그명 (쉼표 구분)
     readerNote: '',          // 독자 지시문
     characterNotes: {},      // (개조) 캐릭터별 지시문 { 캐릭터 카드 파일 이름(avatar): 글 }
+    bannedWords: '',         // (개조) 공통 금지어 — 한 줄에 하나
+    characterBannedWords: {}, // (개조) 캐릭터별 금지어 { 캐릭터 카드 파일 이름(avatar): 글 }
     autoGlossary: false,     // 답변이 쌓이면 새 고유명사를 용어집에 덧붙인다
     autoGlossaryEvery: 10,   // 답변 몇 개마다
     compareEnabled: false,   // 대조 창에서 다른 모델의 번역과 견줘 보기
@@ -253,6 +255,7 @@ function isolateBook(store) {
     store.glossary = [];
     store.voiceCards = [];
     delete store.chatNote;               // (개조) 챗 지시문은 그 챗방 것이라 딸려온 것은 버린다
+    delete store.chatBannedWords;        // (개조) 챗 금지어도 같다
     stashCarry(store, carriedG, carriedV, 'chat');
     store.chatId = id;
     delete store.bookSeeded;
@@ -354,7 +357,7 @@ async function importBookFile(file, owner, scope, policy) {
  * 어떤 경로로 저장소가 오염됐든 남의 방 목록이 프롬프트에 실리지는 않는다.
  */
 function bookForChat(ownerChatId) {
-    const empty = { glossary: [], voiceCards: [], chatNote: '', characterNotes: [] };
+    const empty = { glossary: [], voiceCards: [], chatNote: '', characterNotes: [], chatBanned: '', characterBanned: [] };
     const now = currentChatId();
     if (!now) return empty;                            // 챗이 안 열린 상태 — 실을 근거가 없다
     if (ownerChatId && ownerChatId !== now) return empty;   // 번역 도중 챗방이 바뀌었다
@@ -364,6 +367,8 @@ function bookForChat(ownerChatId) {
         glossary: store.glossary || [], voiceCards: store.voiceCards || [],
         chatNote: String(store.chatNote || '').trim(),         // (개조) 챗 지시문
         characterNotes: characterNotesForChat(),               // (개조) 캐릭터 지시문
+        chatBanned: String(store.chatBannedWords || ''),       // (개조) 챗 금지어
+        characterBanned: chatCharacters().map(c => String(getSettings().characterBannedWords?.[c.avatar] || '')),   // (개조) 캐릭터 금지어
     };
 }
 
@@ -389,6 +394,20 @@ function characterNotesForChat() {
     return chatCharacters()
         .map(c => ({ name: c.name || c.avatar, note: String(notes[c.avatar] || '').trim() }))
         .filter(c => c.note);
+}
+
+/** (개조) 금지어 — 공통·캐릭터·챗 목록을 합친다. 한 줄에 하나, 앞뒤 공백·빈 줄·중복은 뺀다 */
+function bannedWordsFor(ownerChatId) {
+    const book = bookForChat(ownerChatId);
+    const words = [getSettings().bannedWords, ...book.characterBanned, book.chatBanned]
+        .join('\n').split('\n').map(w => w.trim()).filter(Boolean);
+    return [...new Set(words)];
+}
+
+/** (개조) 번역문에 남은 금지어 — 대소문자 무시, 낱말 일부로 들어가 있어도 잡는다. 봉인 표식은 보지 않는다 */
+function bannedWordsIn(text, words) {
+    const plain = String(text || '').replace(SEAL_RX, '').toLowerCase();
+    return words.filter(w => plain.includes(w.toLowerCase()));
 }
 
 /** 이 챗방으로 가져올 수 있는 격리된 목록 (다른 챗방에서 딸려왔거나 구버전 전역에 남은 것) */
@@ -656,6 +675,12 @@ function buildUserPrompt(sealed, srcCode, dstCode, { contextLines = [], extraNot
     }
     if ([note, charNotes.length, book.chatNote].filter(Boolean).length > 1) {
         parts.push('[DIRECTIVE PRIORITY]\nWhere these directives disagree, the chat directive wins over the character directive, and the character directive wins over the reader\'s directive.');
+    }
+
+    // (개조) 금지어
+    const banned = bannedWordsFor(ownerChatId);
+    if (banned.length) {
+        parts.push(`[BANNED WORDS — never use these in the rendering; choose other wording]\n${banned.join('\n')}`);
     }
 
     parts.push(`[RENDERING DIAL]\n${TONE_DIAL_LINES[tone] || TONE_DIAL_LINES[s.toneDial] || TONE_DIAL_LINES[3]}`);
@@ -1321,6 +1346,24 @@ async function llmTranslate(sys, sealedChunk, srcCode, dstCode, vault, { context
         console.debug(`[${MODULE_NAME}] 결과 검증 실패, 재시도:`, notes);
         out = await attempt(notes.join('\n'));
         ({ notes, invalid } = findIssues(out));
+    }
+
+    // (개조) 금지어가 남았으면 한 번만 다시 번역한다. 다시 한 결과에 남아도 그대로 쓰고 더 돌지 않는다.
+    // 다시 한 결과가 번역이 아니거나 봉인을 더 잃었거나 요청이 실패하면 처음 결과를 쓴다.
+    const usedBanned = invalid ? [] : bannedWordsIn(out, bannedWordsFor(ownerChatId));
+    if (usedBanned.length) {
+        console.debug(`[${MODULE_NAME}] 금지어가 남아 다시 번역:`, usedBanned);
+        try {
+            const again = await attempt([...notes, `[WORD CHECK] Your previous reply used these banned words: ${usedBanned.join(', ')}. Render the passage again without them, keeping the meaning.`].join('\n'));
+            const check = findIssues(again);
+            if (!check.invalid && check.notes.length <= notes.length) {
+                out = again;
+                ({ notes, invalid } = check);
+            }
+        } catch (e) {
+            if (signal?.aborted) throw e;
+            console.warn(`[${MODULE_NAME}] 금지어 재번역 실패 — 처음 결과를 씁니다`, e);
+        }
     }
 
     // 번역 자체가 아닌 출력은 저장하면 안 된다
@@ -2205,6 +2248,11 @@ function renderDirectives() {
     $('#icb_char_note').prop('disabled', !chars.length).val(chars.length ? (getSettings().characterNotes[$pick.val()] || '') : '');
     const open = Boolean(currentChatId());
     $('#icb_chat_note').prop('disabled', !open).val(open ? (getBook().chatNote || '') : '');
+    // (개조) 금지어 — 캐릭터 금지어는 위 캐릭터 지시문에서 고른 캐릭터 것
+    $('#icb_banned_words').val(getSettings().bannedWords || '');
+    $('#icb_char_banned_who').text(!chars.length ? '챗을 열면 쓸 수 있습니다' : chars.length > 1 ? '위에서 고른 멤버' : chars[0].name || chars[0].avatar);
+    $('#icb_char_banned').prop('disabled', !chars.length).val(chars.length ? (getSettings().characterBannedWords[$pick.val()] || '') : '');
+    $('#icb_chat_banned').prop('disabled', !open).val(open ? (getBook().chatBannedWords || '') : '');
 }
 
 /** 다른 챗방/구버전 전역에서 딸려온 목록 안내 — 사용자가 누르기 전엔 번역에 쓰이지 않는다 */
@@ -2375,7 +2423,10 @@ function bindUI() {
     $('#icb_seal_tags').on('change', function () { s().sealTags = this.value; save(); });
     $('#icb_reader_note').on('change', function () { s().readerNote = this.value; save(); });
     // (개조) 캐릭터 지시문은 확장 설정에 캐릭터 카드 파일 이름 기준으로, 챗 지시문은 이 챗방 저장소에 둔다
-    $('#icb_char_note_pick').on('change', function () { $('#icb_char_note').val(s().characterNotes[this.value] || ''); });
+    $('#icb_char_note_pick').on('change', function () {
+        $('#icb_char_note').val(s().characterNotes[this.value] || '');
+        $('#icb_char_banned').val(s().characterBannedWords[this.value] || '');   // (개조)
+    });
     $('#icb_char_note').on('change', function () {
         const avatar = $('#icb_char_note_pick').val();
         if (!avatar) return;
@@ -2388,6 +2439,22 @@ function bindUI() {
         const book = getBook();
         if (this.value.trim()) book.chatNote = this.value;
         else delete book.chatNote;
+        await persistBook();
+    });
+    // (개조) 금지어 — 공통·캐릭터는 확장 설정에, 챗 금지어는 이 챗방 저장소에 둔다
+    $('#icb_banned_words').on('change', function () { s().bannedWords = this.value; save(); });
+    $('#icb_char_banned').on('change', function () {
+        const avatar = $('#icb_char_note_pick').val();
+        if (!avatar) return;
+        if (this.value.trim()) s().characterBannedWords[avatar] = this.value;
+        else delete s().characterBannedWords[avatar];
+        save();
+    });
+    $('#icb_chat_banned').on('change', async function () {
+        if (!currentChatId()) return;
+        const book = getBook();
+        if (this.value.trim()) book.chatBannedWords = this.value;
+        else delete book.chatBannedWords;
         await persistBook();
     });
     $('#icb_auto_glossary').on('change', function () { s().autoGlossary = this.checked; save(); });
