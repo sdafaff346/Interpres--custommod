@@ -860,16 +860,18 @@ async function callTranslator(systemPrompt, userPrompt, { maxTokens, usePrefill 
 
 /**
  * (개조) 현재 연결·커넥션 프로필 방식에도 대기 시간 제한을 둔다.
- * 커스텀 API·리버스 프록시처럼 120초 안에 응답이 없으면 실패로 처리해 다음 메시지로 넘어간다.
+ * 300초 안에 응답이 없으면 실패로 처리해 다음 메시지로 넘어간다.
+ * (1.2.3) 120초 → 300초: 드림랜드·cfset 같은 중계는 429가 나면 연결을 붙잡은 채 다시 보내고,
+ * 추론 모델은 첫 글자까지 오래 걸려 120초 안에 끝나지 않는 일이 잦았다.
  * 요청 자체는 끊을 수 없으므로 기다리기만 멈추고 늦게 온 결과는 버린다.
  */
-const ST_TIMEOUT_MS = 120 * 1000;
+const ST_TIMEOUT_MS = 300 * 1000;
 async function raceTimeout(promise, signal) {
     const limit = withTimeout(signal, ST_TIMEOUT_MS);
     try {
         return await raceAbort(promise, limit.signal);
     } catch (e) {
-        if (limit.timedOut()) throw new Error('번역 모델의 응답 대기 시간(120초)이 초과되었습니다. 잠시 후 다시 시도해 보세요.');
+        if (limit.timedOut()) throw new Error('번역 모델의 응답 대기 시간(300초)이 초과되었습니다. 잠시 후 다시 시도해 보세요.');
         throw e;
     } finally {
         limit.done();
@@ -887,13 +889,25 @@ async function callTranslatorST(settings, systemPrompt, userPrompt, tokens, useP
                 { role: 'user', content: userPrompt },
                 ...prefillTurns(usePrefill),
             ];
-            const result = await svc.sendRequest(settings.profileId, messages, tokens, {
-                stream: false,
-                extractData: true,
-                includePreset: false,
-                includeInstruct: false,
-            }, buildProfileOverrides(settings.profileId));
-            return String(result?.content ?? '');
+            let result;
+            try {
+                result = await svc.sendRequest(settings.profileId, messages, tokens, {
+                    stream: false,
+                    extractData: true,
+                    includePreset: false,
+                    includeInstruct: false,
+                }, buildProfileOverrides(settings.profileId));
+            } catch (e) {
+                // (개조 1.2.3) 커넥션 매니저는 'API request failed'만 던지고 진짜 까닭은 cause에 둔다 — 알림에 보이게 꺼낸다
+                const why = e?.cause?.message;
+                throw why ? new Error(`${e.message}: ${why}`) : e;
+            }
+            const content = String(result?.content ?? '');
+            // (개조 1.2.3) 추론만 하다 토큰 한도에 걸려 본문이 빈 경우 — 같은 한도로 다시 보내도 똑같으니 까닭을 알린다
+            if (!content.trim() && String(result?.reasoning ?? '').trim()) {
+                throw new Error(`모델이 번역 없이 추론만 하다 응답 토큰 한도(${tokens})를 다 썼습니다. [모델] 탭의 응답 토큰 한도를 올리거나 추론이 짧은 모델을 쓰세요.`);
+            }
+            return content;
         }
     }
 
