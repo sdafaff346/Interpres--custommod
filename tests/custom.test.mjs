@@ -276,7 +276,7 @@ test('settings panel has the character and chat directive fields under the share
 
 /* ---------- (1.2.1) 현재 연결·커넥션 프로필 대기 시간 제한 ---------- */
 
-test('"current connection" mode gives up after 120 seconds and reports a failure, not a cancel', async (t) => {
+test('"current connection" mode gives up after 300 seconds and reports a failure, not a cancel', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const app = await runtime();
     app.context.generateRaw = () => new Promise(() => {});   // 응답이 오지 않는다
@@ -285,11 +285,11 @@ test('"current connection" mode gives up after 120 seconds and reports a failure
     let settled = false;
     call.catch(() => {}).finally(() => { settled = true; });
     await new Promise(r => setImmediate(r));
-    t.mock.timers.tick(119 * 1000);
+    t.mock.timers.tick(299 * 1000);
     await new Promise(r => setImmediate(r));
-    assert.equal(settled, false, 'still waiting before 120 s');
+    assert.equal(settled, false, 'still waiting before 300 s');
     t.mock.timers.tick(1000);
-    await assert.rejects(call, (e) => e.name !== 'AbortError' && /120초/.test(e.message));
+    await assert.rejects(call, (e) => e.name !== 'AbortError' && /300초/.test(e.message));
 });
 
 test('cancelling a "current connection" request is still a cancel', async () => {
@@ -408,5 +408,71 @@ test('settings panel has the three banned word fields on the basic tab, after th
         assert.ok(at(id) > at('icb_chat_note'), id);
         assert.ok(at(id) < html.indexOf('data-panel="style"'), id);
     }
-    assert.equal(manifest.version, '1.2.2');
+    assert.equal(manifest.version, '1.2.3');
+});
+
+/* ---------- (1.2.3) 중계 커넥션 프로필: 시간 초과·빈 응답·실패 까닭 ---------- */
+
+function profileApp(app, sendRequest) {
+    const seen = [];
+    app.context.__send = async (...args) => { seen.push(args); return sendRequest(...args); };
+    app.run('_sharedModule = { ConnectionManagerRequestService: { sendRequest: (...a) => __send(...a) } }');
+    Object.assign(app.getSettings(), { apiMode: 'profile', profileId: 'relay' });
+    return seen;
+}
+
+test('profile mode waits past 120 s for a slow relay and uses its reply', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const app = await runtime();
+    profileApp(app, () => new Promise(r => setTimeout(() => r({ content: '번역문', reasoning: '' }), 200 * 1000)));
+    const call = app.run('callTranslator("sys", "user", {})');
+    await new Promise(r => setImmediate(r));
+    t.mock.timers.tick(200 * 1000);
+    assert.equal(await call, '번역문');
+});
+
+test('profile mode gives up after 300 seconds with a timeout message', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const app = await runtime();
+    profileApp(app, () => new Promise(() => {}));
+    const call = app.run('callTranslator("sys", "user", {})');
+    let settled = false;
+    call.catch(() => {}).finally(() => { settled = true; });
+    await new Promise(r => setImmediate(r));
+    t.mock.timers.tick(299 * 1000);
+    await new Promise(r => setImmediate(r));
+    assert.equal(settled, false);
+    t.mock.timers.tick(1000);
+    await assert.rejects(call, /300초/);
+});
+
+test('profile mode shows the real reason instead of only "API request failed"', async () => {
+    const app = await runtime();
+    profileApp(app, async () => { throw new Error('API request failed', { cause: new Error('unauthorized') }); });
+    await assert.rejects(app.run('callTranslator("sys", "user", {})'), (e) => /API request failed: unauthorized/.test(e.message));
+});
+
+test('profile mode: thinking-only empty reply is reported once with the token limit, not retried', async () => {
+    const app = await runtime();
+    const seen = profileApp(app, async () => ({ content: '', reasoning: 'long thoughts' }));
+    app.getSettings().responseTokens = 8192;
+    await assert.rejects(app.run('callTranslator("sys", "user", {})'), (e) => /추론만/.test(e.message) && /8192/.test(e.message));
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0][2], 8192, 'max tokens sent as set');
+});
+
+test('profile mode: an empty reply without thoughts still goes through the usual check', async () => {
+    const app = await runtime();
+    profileApp(app, async () => ({ content: '', reasoning: '' }));
+    assert.equal(await app.run('callTranslator("sys", "user", {})'), '');
+});
+
+test('profile mode: request shape to the connection manager is unchanged', async () => {
+    const app = await runtime();
+    const seen = profileApp(app, async () => ({ content: 'ok' }));
+    assert.equal(await app.run('callTranslator("sys", "user", {})'), 'ok');
+    const [id, messages, , opts] = seen[0];
+    assert.equal(id, 'relay');
+    assert.equal(messages.map(m => m.role).join(','), 'system,user');
+    assert.deepEqual({ ...opts }, { stream: false, extractData: true, includePreset: false, includeInstruct: false });
 });
