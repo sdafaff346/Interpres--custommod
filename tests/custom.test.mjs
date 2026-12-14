@@ -408,7 +408,7 @@ test('settings panel has the three banned word fields on the basic tab, after th
         assert.ok(at(id) > at('icb_chat_note'), id);
         assert.ok(at(id) < html.indexOf('data-panel="style"'), id);
     }
-    assert.equal(manifest.version, '1.2.3');
+    assert.equal(manifest.version, '1.2.4');
 });
 
 /* ---------- (1.2.3) 중계 커넥션 프로필: 시간 초과·빈 응답·실패 까닭 ---------- */

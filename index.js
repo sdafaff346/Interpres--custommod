@@ -1412,6 +1412,12 @@ function setBusyIcon(mesId, busy) {
     btn.toggleClass('fa-spin fa-hourglass-half', busy).toggleClass('fa-earth-asia', !busy);
 }
 
+/** 재번역이 도는 동안 그 메시지의 재번역 단추를 도는 아이콘으로 */
+function setRedoIcon(mesId, busy) {
+    const btn = $(`#chat .mes[mesid="${mesId}"] .icb_redo_btn`);
+    btn.toggleClass('fa-spinner fa-spin', busy).toggleClass('fa-arrows-rotate', !busy);
+}
+
 /** 수신(AI 응답) 메시지 번역: 모델어 → 감상어 */
 /* ------------------------------------------------------------
  * 작업 표시 — 메시지 위에 진행률·취소·다시
@@ -1419,7 +1425,7 @@ function setBusyIcon(mesId, busy) {
 
 const jobs = new Map(); // key → Job
 
-function startJob(key, { mesId = -1, label = '번역', isCurrent = () => true, retry = null } = {}) {
+function startJob(key, { mesId = -1, label = '번역', isCurrent = () => true, retry = null, alwaysShow = false } = {}) {
     const ownerChatId = currentChatId();
     jobs.get(key)?.cancel();
     const job = new Job({
@@ -1427,7 +1433,7 @@ function startJob(key, { mesId = -1, label = '번역', isCurrent = () => true, r
         isCurrent: () => currentChatId() === ownerChatId && isCurrent(),
         onChange: () => renderJob(job),
     });
-    Object.assign(job, { mesId, retry, ownerChatId });
+    Object.assign(job, { mesId, retry, ownerChatId, alwaysShow });
     jobs.set(key, job);
     renderJob(job);
     return job;
@@ -1439,6 +1445,8 @@ function jobRow(job) {
 
 function renderJob(job) {
     let $row = jobRow(job);
+    // 재번역은 도는 동안 재번역 단추가 돌고, 끝나거나 실패·취소하면 원래 아이콘으로
+    if (job.alwaysShow && job.mesId >= 0) setRedoIcon(job.mesId, job.status === 'running' && jobs.get(job.key) === job);
     // 끝났거나 다른 채팅의 것이면 지운다. 실패·취소는 "다시"를 누를 수 있게 남긴다.
     if (jobs.get(job.key) !== job || job.ownerChatId !== currentChatId() || job.status === 'done'
         || (job.status === 'cancelled' && !job.retry) || (job.mesId >= 0 && chat[job.mesId] && !job.isCurrent() && job.status !== 'running')) {
@@ -1446,7 +1454,8 @@ function renderJob(job) {
         return;
     }
     // 짧은 작업은 표시하지 않는다 — 조각이 하나뿐이고 아직 돌고 있으면 메시지의 모래시계로 충분하다
-    if (job.status === 'running' && job.total <= 1 && !$row.length) return;
+    // (재번역은 짧아도 늘 보인다 — 돌고 있는지 알 수 있게)
+    if (job.status === 'running' && job.total <= 1 && !job.alwaysShow && !$row.length) return;
     if (!$row.length) {
         $row = $('<div class="icb-job" role="status" aria-live="polite"><span class="icb-job__bar"><i></i></span><span class="icb-job__text"></span><button type="button" class="icb-job__act"></button></div>')
             .attr('data-job', job.key);
@@ -1555,7 +1564,7 @@ async function toggleCodeBlock(mesId, index) {
 }
 
 /** 수신(AI 응답) 메시지 번역: 모델어 → 감상어 */
-async function translateIncoming(mesId, { force = false, fresh = false, previous = null, tone } = {}) {
+async function translateIncoming(mesId, { force = false, fresh = false, previous = null, tone, showProgress = false } = {}) {
     const s = getSettings();
     const message = chat[mesId];
     if (!message || isSwipeGenerating(mesId)) return false;
@@ -1603,9 +1612,10 @@ async function translateIncoming(mesId, { force = false, fresh = false, previous
         ...(Array.isArray(message.extra.interpres_codeblocks_keep) ? message.extra.interpres_codeblocks_keep : []),
     ];
     const job = startJob(`in:${mesId}`, {
-        mesId: Number(mesId), label: message.is_user ? '내 메시지 번역' : '번역',
+        mesId: Number(mesId), label: showProgress ? '재번역' : message.is_user ? '내 메시지 번역' : '번역',
         isCurrent: () => chat[mesId] === message && String(message.mes || '') === source,
-        retry: () => translateIncoming(mesId, { force: true, fresh, previous: prior }),
+        retry: () => translateIncoming(mesId, { force: true, fresh, previous: prior, showProgress }),
+        alwaysShow: showProgress,
     });
     let error = null;
     try {
@@ -2664,7 +2674,7 @@ function bindUI() {
         const message = chat[mesId];
         if (!message) return;
         // 옛 번역을 미리 지우지 않는다 — 실패하면 그대로 남고, 거기에만 있던 그림도 새 번역으로 넘어간다
-        await translateIncoming(mesId, { force: true, fresh: true });
+        await translateIncoming(mesId, { force: true, fresh: true, showProgress: true });
     });
 }
 
