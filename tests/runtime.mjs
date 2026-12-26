@@ -36,6 +36,7 @@ export async function runtime({ translate } = {}) {
         getContext: () => ({ chatId: 'chat-1', saveChat: async () => {}, characters: [], characterId: 0 }),
         callGenericPopup: async () => false, POPUP_TYPE: { CONFIRM: 1, TEXT: 2, INPUT: 3 },
         SlashCommandParser: { addCommandObject() {} }, SlashCommand: { fromProps: (x) => x }, SlashCommandArgument: { fromProps: (x) => x }, ARGUMENT_TYPE: {},
+        amount_gen: 0,
         generateRaw: async ({ prompt, systemPrompt }) => {
             const user = prompt[0].content;
             calls.push(user);

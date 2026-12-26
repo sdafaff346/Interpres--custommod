@@ -23,6 +23,7 @@ import {
     updateMessageBlock,
     reloadCurrentChat,
     getRequestHeaders,
+    amount_gen,
 } from "../../../../script.js";
 import { extension_settings, getContext, saveMetadataDebounced } from "../../../extensions.js";
 import { oai_settings } from "../../../openai.js";
@@ -755,7 +756,8 @@ function normalizeApiUrl(url) {
     let u = String(url || '').trim().replace(/\/+$/, '');
     if (!u) return '';
     if (!/\/chat\/completions$/.test(u)) {
-        if (/\/v1$/.test(u)) u += '/chat/completions';
+        // (개조 1.2.5) /v1 말고도 버전으로 끝나는 주소가 있다 — 구글 …/v1beta/openai, GLM …/paas/v4
+        if (/\/v\d+(?:beta|alpha)?\d*(?:\/openai)?$/.test(u)) u += '/chat/completions';
         else if (!/\/(completions|generate)$/.test(u)) u += '/v1/chat/completions';
     }
     return u;
@@ -780,7 +782,7 @@ async function callDirectApi(systemPrompt, userPrompt, tokens, usePrefill = true
     const headers = { 'Content-Type': 'application/json' };
     if (cfg.key) headers['Authorization'] = `Bearer ${cfg.key}`;
 
-    const limit = withTimeout(signal, Math.max(10, cfg.timeoutSec || 120) * 1000);
+    const limit = withTimeout(signal, Math.max(300, cfg.timeoutSec || 0) * 1000);   // (개조 1.2.5) 바꿀 칸이 없으니 다른 방식과 같은 300초
     try {
         const response = await fetch(url, {
             method: 'POST',
@@ -822,7 +824,7 @@ async function callDirectApi(systemPrompt, userPrompt, tokens, usePrefill = true
         return String(content);
     } catch (e) {
         if (signal?.aborted) throw cancelled();
-        if (limit.timedOut()) throw new Error('번역 모델의 응답 대기 시간이 초과되었습니다. 잠시 후 다시 시도하거나 시간 제한을 늘려 보세요.');
+        if (limit.timedOut()) throw new Error('번역 모델의 응답 대기 시간이 초과되었습니다. 잠시 후 다시 시도해 보세요.');
         throw e;
     } finally {
         limit.done();
@@ -878,6 +880,27 @@ async function raceTimeout(promise, signal) {
     }
 }
 
+/**
+ * (개조 1.2.5) 실리태번의 generateRaw는 응답 길이를 전역 설정에 잠깐 덮어쓰고 요청을 만든 뒤 되돌린다.
+ * 둘이 겹치면 두 번째가 이미 덮어쓴 값을 "원래 값"으로 기억해, 사용자의 응답 길이 설정이 번역용 값으로 바뀐 채 남는다.
+ * 그래서 앞 요청이 설정을 되돌려 놓은 뒤에 다음 요청을 시작한다. 답을 기다리는 동안은 그대로 겹쳐서 돈다.
+ */
+let rawGate = Promise.resolve();
+async function generateRawInTurn(options) {
+    const previous = rawGate;
+    let open;
+    rawGate = new Promise(resolve => { open = resolve; });
+    await previous;
+    const lengths = () => `${oai_settings?.openai_max_tokens}|${amount_gen}`;
+    const before = lengths();
+    let settled = false;
+    const run = generateRaw(options);
+    const watch = () => { if (settled || lengths() === before) open(); else setTimeout(watch, 20); };
+    run.catch(() => {}).then(() => { settled = true; });
+    watch();
+    return await run;
+}
+
 async function callTranslatorST(settings, systemPrompt, userPrompt, tokens, usePrefill) {
 
     if (settings.apiMode === 'profile' && settings.profileId) {
@@ -911,12 +934,18 @@ async function callTranslatorST(settings, systemPrompt, userPrompt, tokens, useP
         }
     }
 
-    return await generateRaw({
-        prompt: [{ role: 'user', content: userPrompt }, ...prefillTurns(usePrefill)],
-        systemPrompt,
-        responseLength: tokens,
-        trimNames: false,
-    });
+    try {
+        return await generateRawInTurn({
+            prompt: [{ role: 'user', content: userPrompt }, ...prefillTurns(usePrefill)],
+            systemPrompt,
+            responseLength: tokens,
+            trimNames: false,
+        });
+    } catch (e) {
+        // (개조 1.2.5) 빈 응답이면 generateRaw는 오류를 던진다 — 다른 연결 방식처럼 빈 글로 돌려 재시도와 안내가 똑같이 돌게
+        if (e?.message === 'No message generated') return '';
+        throw e;
+    }
 }
 
 /** 모델이 붙였을지 모르는 군더더기 제거 */
@@ -926,6 +955,8 @@ function tidyOutput(text, original) {
     t = t.replace(/<(think|thinking|thought|reasoning|reflection)>[\s\S]*?<\/\1>/gi, '');
     // 닫는 태그만 남은 경우: 태그 이전 전체가 사고 과정
     t = t.replace(/^[\s\S]*?<\/(think|thinking|thought|reasoning|reflection)>/i, '');
+    // (개조 1.2.5) 여는 태그만 있으면 생각하다 잘린 것 — 생각을 번역으로 저장하지 않는다
+    if (!/<(?:think|thinking|thought|reasoning|reflection)>/i.test(original)) t = t.replace(/^\s*<(think|thinking|thought|reasoning|reflection)>[\s\S]*$/i, '');
     t = t.trim();
     // 원문에 코드 펜스가 없는데 전체가 펜스로 감싸져 나온 경우
     if (!/```/.test(original)) {
@@ -949,7 +980,10 @@ function scriptRatio(text, code) {
     let rx;
     switch (code) {
         case 'ko': rx = /[\uAC00-\uD7A3]/g; break;
-        case 'ja': rx = /[\u3040-\u30FF\u4E00-\u9FFF]/g; break;
+        case 'ja':
+            // (개조 1.2.5) 한자만 있으면 중국어다 — 가나가 섞여 있어야 일본어로 본다
+            if ((t.match(/[\u3040-\u30FF]/g) || []).length / t.length < 0.05) return 0;
+            rx = /[\u3040-\u30FF\u4E00-\u9FFF]/g; break;
         case 'zh': rx = /[\u4E00-\u9FFF]/g; break;
         case 'ru': rx = /[\u0400-\u04FF]/g; break;
         case 'th': rx = /[\u0E00-\u0E7F]/g; break;
@@ -1293,8 +1327,11 @@ function learnEdits(source, edited, srcCode, dstCode) {
  * 문제가 없으면 null, 있으면 이유 문자열을 반환.
  */
 function validateRendering(out, sealedChunk, srcCode, dstCode) {
-    const source = String(sealedChunk).replace(SEAL_RX, '').trim();
+    // (개조 1.2.5) 봉인 표식과 HTML 태그는 글이 아니다 — 양쪽에서 똑같이 빼고 견준다 (화면이 많은 답변의 멀쩡한 번역을 버리지 않게)
+    const words = (t) => String(t).replace(SEAL_RX, '').replace(/<\/?[A-Za-z][^<>]*>/g, '').trim();
+    const source = words(sealedChunk);
     if (!out || !out.trim()) return 'empty reply';
+    out = words(out);
     if (source.length < 80) return null; // 짧은 조각은 판별이 불안정하므로 통과
 
     // 1) 언어 검사: 원문이 확실히 원문 언어인데 결과도 여전히 원문 언어면 번역이 아니다
@@ -1315,7 +1352,8 @@ function validateRendering(out, sealedChunk, srcCode, dstCode) {
     }
 
     // 3) 길이 검사: 원문 대비 지나치게 짧으면 요약/누락
-    if (out.length < source.length * 0.25) {
+    // (개조 1.2.5) 중국어는 멀쩡한 번역도 원문의 4분의 1 안팎으로 짧다
+    if (out.length < source.length * (dstCode === 'zh' && srcCode !== 'ja' ? 0.12 : 0.25)) {
         return 'reply is far shorter than the passage';
     }
     return null;
@@ -1629,6 +1667,7 @@ async function translateIncoming(mesId, { force = false, fresh = false, previous
         await redraw(mesId, message);
 
         if (s.translateReasoning && message.extra.reasoning) {
+            await getContext().saveChat();   // (개조 1.2.5) 아래 추론 번역이 실패해도 본문 번역은 남게
             const rt = await translateText(String(message.extra.reasoning), s.storyLang, s.viewLang, { mesId: Number(mesId), job });
             job.check();
             message.extra.reasoning_display_text = rt;
@@ -1645,7 +1684,7 @@ async function translateIncoming(mesId, { force = false, fresh = false, previous
         return false;
     } finally {
         job.finish(error);
-        if (jobs.get(job.key) === job) setBusyIcon(mesId, false);
+        if ((jobs.get(job.key) ?? job) === job) setBusyIcon(mesId, false);   // 버려진 작업이면 새 작업이 없을 때만 끈다
         decorateMessages();
     }
 }
@@ -1659,6 +1698,7 @@ async function translateOutgoing(mesId) {
 
     const source = String(message.mes || '');
     if (!source.trim()) return;
+    if (message.extra.display_text) return;   // (개조 1.2.5) 이미 번역해 보낸 메시지가 다시 그려진 것 — 번역문을 또 번역하지 않는다
     if (s.skipIfNative && canSkipNative(s.storyLang, s.viewLang) && looksLikeLang(source, s.storyLang)) return;
 
     const flightKey = `out:${mesId}`;
@@ -1671,6 +1711,7 @@ async function translateOutgoing(mesId) {
         if (String(chat[mesId]?.mes || '') !== source) return;
         message.extra.display_text = source;   // 화면엔 내가 쓴 원문
         message.mes = translated;              // 모델에겐 번역문
+        message.extra.interpres_codeblocks_sent = getStringHash(translated);   // (개조 1.2.5) 수정을 취소했을 때 되돌리려고
         refreshMessage(mesId, message);
         // 저장은 이어지는 생성 흐름이 끝나며 자동으로 이뤄진다
     } catch (e) {
@@ -1818,7 +1859,7 @@ async function translateWholeChat() {
             if (!text.trim()) continue;
             // 내 메시지는 감상어로 직접 쓴 경우가 많다 — 설정과 무관하게 같은 언어는 다시 번역하지 않는다
             if ((s.skipIfNative || m.is_user) && canSkipNative(s.viewLang, s.storyLang) && looksLikeLang(text, s.viewLang)) continue;
-            targets.push(i);
+            targets.push(m);
         }
         if (!targets.length) { toastr.info('번역할 메시지가 없습니다.'); return; }
         $('#icb_batch_cancel').show();
@@ -1828,8 +1869,9 @@ async function translateWholeChat() {
         let next = 0;
         const worker = async () => {
             while (!batchStop && next < targets.length && currentChatId() === ownerChatId) {
-                const i = targets[next++];
-                const ok = await translateIncoming(i, { force: true });
+                // (개조 1.2.5) 도는 사이 메시지를 지우면 번호가 밀린다 — 번호가 아니라 메시지로 찾는다
+                const i = chat.indexOf(targets[next++]);
+                const ok = i < 0 || await translateIncoming(i, { force: true });
                 if (ok) done++; else if (!batchStop) failed++;
                 $prog.text(`${done + failed}/${targets.length}${failed ? ` · 실패 ${failed}` : ''}`);
             }
@@ -1866,6 +1908,7 @@ async function clearAllTranslations() {
             delete m.extra.interpres_codeblocks_keep;
             delete m.extra.interpres_codeblocks_code;
             delete m.extra.interpres_codeblocks_tone;
+            delete m.extra.interpres_codeblocks_sent;
         }
     }
     await getContext().saveChat();
@@ -2002,11 +2045,13 @@ async function openComparePopup(mesId) {
  * 자동 스캔 (말투 카드 · 용어집)
  * ============================================================ */
 
+const SCAN_MATERIAL_CHARS = 12000;
 function collectScanMaterial() {
-    const ctx = getContext();
     const parts = [];
-    const char = ctx.characters?.[ctx.characterId];
-    if (char) {
+    // (개조 1.2.5) 그룹 챗이면 멤버 전부
+    const cast = chatCharacters();
+    for (const char of cast) {
+        if (cast.length > 1) parts.push(`[Character: ${char.name}]`);
         if (char.description) parts.push(`[Character description]\n${substituteParams(char.description)}`);
         if (char.personality) parts.push(`[Personality]\n${substituteParams(char.personality)}`);
         if (char.mes_example) parts.push(`[Example dialogue]\n${substituteParams(char.mes_example)}`);
@@ -2015,21 +2060,45 @@ function collectScanMaterial() {
     // 최근 대화 표본
     const recent = chat.filter(m => !m.is_system).slice(-8)
         .map(m => `${m.name}: ${String(m.mes || '').slice(0, 400)}`);
-    if (recent.length) parts.push(`[Recent chat sample]\n${recent.join('\n')}`);
-    return parts.join('\n\n').slice(0, 12000);
+    const sample = recent.length ? `[Recent chat sample]\n${recent.join('\n')}` : '';
+    // (개조 1.2.5) 카드가 길어도 최근 대화가 잘려 나가지 않게 자리를 먼저 떼어 둔다
+    const cards = parts.join('\n\n').slice(0, SCAN_MATERIAL_CHARS - sample.length);
+    return [cards, sample].filter(Boolean).join('\n\n');
 }
 
-function parseJsonLoose(text) {
-    if (!text) return null;
-    let t = String(text).trim();
-    t = t.replace(/^```(?:json)?/i, '').replace(/```$/m, '').trim();
-    const start = t.indexOf('{');
-    if (start < 0) return null;
-    for (let end = t.length; end > start; end--) {
-        if (t[end - 1] !== '}') continue;
-        try { return JSON.parse(t.slice(start, end)); } catch { /* keep shrinking */ }
+/** (개조 1.2.5) 스캔 요청 한 번. 추론 모델은 생각에도 토큰을 쓰므로 [모델] 탭의 응답 토큰 한도를 그대로 준다 */
+async function callScanner(systemPrompt, material) {
+    const maxTokens = Math.max(2048, Number(getSettings().responseTokens) || 0);
+    // 스캔은 JSON 한 덩이를 받아야 하므로 프리필을 태우지 않는다
+    const raw = await callTranslator(systemPrompt, `${material}\n\n[End of material]\nDo not continue the story. Reply with the JSON object only.`, { maxTokens, usePrefill: false });
+    if (!String(raw ?? '').trim()) {
+        throw new Error(`모델이 빈 응답을 돌려줬습니다. [모델] 탭의 응답 토큰 한도(지금 ${maxTokens})를 올리거나 다른 모델로 해 보세요.`);
     }
-    return null;
+    return raw;
+}
+
+/** 스캔이 도는 동안 떠 있는 알림. 돌려준 함수를 부르면 걷힌다 */
+function scanToast(text) {
+    const $toast = toastr.info(text, 'Interpres Custom', { timeOut: 0, extendedTimeOut: 0 });
+    return () => toastr.clear?.($toast, { force: true });
+}
+
+/**
+ * (개조 1.2.5) 스캔 답에서 항목 목록을 꺼낸다. 앞뒤에 말이 붙거나, 목록만 오거나, 끝이 잘려도 온전한 항목은 살린다.
+ * 반환: 항목 배열, 목록이라고 볼 것이 없으면 null
+ */
+function parseScanList(text, key, fields) {
+    const t = tidyOutput(text, '');
+    const items = [];
+    // 항목은 안에 중괄호가 없는 납작한 객체다 — 문자열 속 중괄호는 건너뛰며 하나씩 읽는다
+    for (const m of t.matchAll(/\{(?:[^{}"]|"(?:[^"\\]|\\.)*")*\}/g)) {
+        try {
+            const item = JSON.parse(m[0]);
+            if (fields.every(f => f in item)) items.push(item);
+        } catch { /* 망가진 항목은 건너뛴다 */ }
+    }
+    if (items.length) return items;
+    return new RegExp(`"${key}"\\s*:\\s*\\[\\s*\\]`).test(t) || t === '[]' ? [] : null;
 }
 
 async function scanVoiceCards() {
@@ -2037,13 +2106,11 @@ async function scanVoiceCards() {
     try { owner = captureBook(); } catch (e) { toastr.warning(e.message); return; }
     const material = collectScanMaterial();
     if (!material.trim()) { toastr.warning('스캔할 캐릭터/대화 자료가 없습니다.'); return; }
-    toastr.info('말투를 분석하는 중…', 'Interpres Custom');
+    const closeToast = scanToast('말투를 분석하는 중…');
     try {
-        // 스캔은 JSON 한 덩이를 받아야 하므로 프리필을 태우지 않는다
-        const raw = await callTranslator(VOICE_SCAN_PROMPT, material, { maxTokens: 2048, usePrefill: false });
+        const raw = await callScanner(VOICE_SCAN_PROMPT, material);
         assertCurrentBook(owner);
-        const json = parseJsonLoose(raw);
-        const voices = Array.isArray(json?.voices) ? json.voices : [];
+        const voices = parseScanList(raw, 'voices', ['name', 'style']) || [];
         if (!voices.length) { toastr.warning('말투를 추출하지 못했습니다.'); return; }
         const book = getBook();
         let added = 0;
@@ -2061,7 +2128,7 @@ async function scanVoiceCards() {
         toastr.success(`말투 카드 ${added}개 갱신`, 'Interpres Custom');
     } catch (e) {
         toastr.error(String(e.message || e), '말투 스캔 실패');
-    }
+    } finally { closeToast(); }
 }
 
 /** 자료에서 용어를 뽑아 용어집에 없는 것만 덧붙인다. 반환: 추가한 수 (-1이면 모델이 아무것도 못 뽑음) */
@@ -2070,13 +2137,13 @@ async function harvestTerms(material, owner) {
     const known = getBook().glossary.map(g => g.src).filter(Boolean);
     const skip = known.length ? `\n\nAlready on the sheet — do not list these again:\n${known.slice(-300).join(', ')}` : '';
     const sys = `${TERM_SCAN_PROMPT}\n\nSource language: ${langName(s.storyLang)}. Target language: ${langName(s.viewLang)}.${skip}`;
-    const raw = await callTranslator(sys, material, { maxTokens: 2048, usePrefill: false });
+    const raw = await callScanner(sys, material);
     assertCurrentBook(owner);
-    const json = parseJsonLoose(raw);
-    if (!Array.isArray(json?.terms)) return -1;
+    const terms = parseScanList(raw, 'terms', ['src', 'dst']);
+    if (!terms) return -1;
     const book = getBook();
     let added = 0;
-    for (const t of json.terms) {
+    for (const t of terms) {
         const src = String(t.src || '').trim();
         const dst = String(t.dst || '').trim();
         if (!src || !dst || src === dst && src.length < 2) continue;
@@ -2096,14 +2163,14 @@ async function scanGlossary() {
     try { owner = captureBook(); } catch (e) { toastr.warning(e.message); return; }
     const material = collectScanMaterial();
     if (!material.trim()) { toastr.warning('스캔할 캐릭터/대화 자료가 없습니다.'); return; }
-    toastr.info('용어를 수집하는 중…', 'Interpres Custom');
+    const closeToast = scanToast('용어를 수집하는 중…');
     try {
         const added = await harvestTerms(material, owner);
         if (added < 0) { toastr.warning('용어를 추출하지 못했습니다.'); return; }
         toastr.success(`용어 ${added}개 추가 (중복 제외)`, 'Interpres Custom');
     } catch (e) {
         toastr.error(String(e.message || e), '용어 스캔 실패');
-    }
+    } finally { closeToast(); }
 }
 
 /** 마지막으로 훑은 뒤 쌓인 답변 (아직 훑은 적 없으면 최근 것만) */
@@ -2421,7 +2488,7 @@ function bindUI() {
     const save = () => saveSettingsDebounced();
     const s = () => getSettings();
 
-    $('#icb_enabled').on('change', function () { s().enabled = this.checked; save(); startRenderRecovery(); decorateMessages(); });
+    $('#icb_enabled').on('change', function () { s().enabled = this.checked; save(); startRenderRecovery(); decorateMessages(); syncComposerButton(); });
     $('#icb_auto_in').on('change', function () { s().autoIn = this.checked; save(); });
     $('#icb_auto_out').on('change', function () { s().autoOut = this.checked; save(); });
     $('#icb_reasoning').on('change', function () { s().translateReasoning = this.checked; save(); });
@@ -2567,6 +2634,7 @@ function bindUI() {
 
     // 용어집 (챗방별 저장)
     $('#icb_glossary_add').on('click', async () => {
+        if (!currentChatId()) { toastr.warning('먼저 채팅방을 열어 주세요.'); return; }
         getBook().glossary.push({ id: uuidv4(), src: '', dst: '' });
         renderGlossary();
         await persistBook();
@@ -2601,6 +2669,7 @@ function bindUI() {
 
     // 말투 카드 (챗방별 저장)
     $('#icb_voice_add').on('click', async () => {
+        if (!currentChatId()) { toastr.warning('먼저 채팅방을 열어 주세요.'); return; }
         getBook().voiceCards.push({ id: uuidv4(), name: '', style: '' });
         renderVoiceCards();
         await persistBook();
@@ -2762,6 +2831,9 @@ function registerCommands() {
                 st.enabled = v === 'on' ? true : v === 'off' ? false : !st.enabled;
                 saveSettingsDebounced();
                 syncUIFromSettings();
+                startRenderRecovery();
+                decorateMessages();
+                syncComposerButton();
                 return st.enabled ? 'Interpres Custom: ON' : 'Interpres Custom: OFF';
             },
         }));
@@ -2776,8 +2848,8 @@ function registerCommands() {
                     id = chat.map((m, i) => (!m.is_user && !m.is_system) ? i : -1).filter(i => i >= 0).pop();
                 }
                 if (id === undefined || !chat[id]) return '대상 메시지가 없습니다.';
-                await translateIncoming(id, { force: true });
-                return `#${id} 번역 완료`;
+                const ok = await translateIncoming(id, { force: true });
+                return ok ? `#${id} 번역 완료` : `#${id} 번역하지 못했습니다.`;
             },
         }));
 
@@ -2847,6 +2919,12 @@ function bindEvents() {
         if (!st.enabled || !st.autoIn) return;
         const m = chat[mesId];
         if (!m || m.is_user || m.is_system) return;
+        // (개조 1.2.5) 실리태번이 그 답변의 번역까지 되돌려 놓았으면 그대로 쓴다 — 손본 번역을 지우거나 다시 부르지 않게
+        if (m.extra?.display_text && m.extra.interpres_codeblocks_src === getStringHash(String(m.mes || ''))) {
+            dropJob(`in:${mesId}`);
+            await redraw(mesId, m);
+            return;
+        }
         // 스와이프로 본문이 바뀌었으니 이전 번역 표시도 원문 보기 선택도 무효
         if (m.extra) {
             delete m.extra.display_text;
@@ -2862,15 +2940,41 @@ function bindEvents() {
         await translateIncoming(mesId);
     });
 
+    // (개조 1.2.5) 실리태번 기본 번역 확장은 메시지 편집이 끝나면(취소해도) 남의 번역 표시까지 지운다.
+    // 지우기 전에 맡아 두었다가, 원문이 그대로면 아래에서 되돌려 놓는다.
+    const heldViews = new WeakMap();
+    eventSource.makeFirst(event_types.MESSAGE_UPDATED, (mesId) => {
+        const m = chat[mesId];
+        if (m?.extra?.display_text) heldViews.set(m, { display_text: m.extra.display_text, reasoning_display_text: m.extra.reasoning_display_text });
+    });
+    const putBack = async (mesId, m, held) => {
+        if (held && !m.extra.display_text) m.extra.display_text = held.display_text;
+        if (held?.reasoning_display_text && !m.extra.reasoning_display_text) {
+            m.extra.reasoning_display_text = held.reasoning_display_text;
+            refreshReasoning(mesId);
+        }
+        // 편집 창을 닫으며 실리태번이 원문으로 그려 둔 화면을 번역으로 다시 그린다
+        if (m.extra.display_text) await redraw(mesId, m);
+    };
+
     eventSource.on(event_types.MESSAGE_UPDATED, async (mesId) => {
         const st = getSettings();
-        if (!st.enabled) return;
         const m = chat[mesId];
+        const held = m && heldViews.get(m);
+        if (m) heldViews.delete(m);
+        if (!st.enabled) return;
         if (!m || m.is_system) return;
+        if (m.is_user && m.extra?.interpres_codeblocks_sent !== undefined) {
+            // 입력 번역으로 보낸 내 메시지: 보낸 글이 그대로면 내가 쓴 글을 다시 보인다
+            if (m.extra.interpres_codeblocks_sent === getStringHash(String(m.mes || ''))) { await putBack(mesId, m, held); return; }
+            delete m.extra.interpres_codeblocks_sent;
+            delete m.extra.display_text;   // 보낸 글을 고쳤으니 예전에 쓴 글을 보이면 안 된다
+        }
         if (m.is_user) {
             // (개조) 전체 번역으로 붙인 내 메시지 번역(도장 있음)만 다룬다. 입력 번역(도장 없음)은 건드리지 않는다.
             const stamp = m.extra?.interpres_codeblocks_src;
-            if (stamp === undefined || stamp === getStringHash(String(m.mes || ''))) return;
+            if (stamp === undefined) return;
+            if (stamp === getStringHash(String(m.mes || ''))) { await putBack(mesId, m, held); return; }
             dropJob(`in:${mesId}`);
             for (const key of ['display_text', 'interpres_codeblocks_src', 'interpres_codeblocks_code', 'interpres_codeblocks_media',
                 'interpres_codeblocks_keep', 'interpres_codeblocks_hidden', 'interpres_codeblocks_original']) delete m.extra[key];
@@ -2884,12 +2988,13 @@ function bindEvents() {
         // (대조 팝업에서 번역만 손봤거나, 다른 확장이 메시지를 다시 저장한 경우 —
         //  예전엔 플래그 하나로 "다음 한 번만 무시"했는데, 그 한 번이 엉뚱한 데서 소모되곤 했다.)
         const srcHash = getStringHash(String(m.mes || ''));
-        if (m.extra.interpres_codeblocks_src === srcHash) return;
+        if (m.extra.interpres_codeblocks_src === srcHash) { await putBack(mesId, m, held); return; }
 
         // 본문이 실제로 바뀌었다 — 예전 번역도 원문 보기 선택도 의미를 잃는다
-        const hadTranslation = Boolean(m.extra.display_text);
+        const shown = m.extra.display_text || held?.display_text || '';
+        const hadTranslation = Boolean(shown);
         // 떼어 내기 전에 옛 번역을 넘겨 둔다 — 거기에만 있던 그림을 새 번역에 다시 얹기 위해
-        const previous = { text: stripMarks(m.extra.display_text || ''), media: m.extra.interpres_codeblocks_media };
+        const previous = { text: stripMarks(shown), media: m.extra.interpres_codeblocks_media };
         delete m.extra.display_text;
         delete m.extra.interpres_codeblocks_original;
         delete m.extra.interpres_codeblocks_hidden;

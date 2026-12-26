@@ -148,7 +148,7 @@ for (const scan of ['scanVoiceCards', 'scanGlossary']) {
             toastr: { info() {}, warning() {}, error: message => errors.push(message) },
         });
         const guards = source.slice(source.indexOf('function captureBook('), source.indexOf('function downloadBook('));
-        const start = source.indexOf('async function scanVoiceCards(');
+        const start = source.indexOf('async function callScanner(');
         const end = source.indexOf('\n/* ===', start);
         vm.runInContext(guards + source.slice(start, end), context);
         await context[scan]();
